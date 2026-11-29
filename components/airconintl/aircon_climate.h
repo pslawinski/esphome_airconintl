@@ -124,8 +124,9 @@ class AirconClimate : public PollingComponent, public climate::Climate, public u
                    (unsigned) this->parser_.dropped_size(),
                    this->parser_.dropped_size() > 4 ? (unsigned) this->parser_.data()[4] + 9 : 0u,
                    (unsigned) (millis() - this->last_tx_ms_));
-          if (this->parser_.dropped_size() == this->parser_.size())
+          if (this->parser_.dropped_size() == this->parser_.size()) {
             ESP_LOGW(TAG, "  %s", hex_(this->parser_.data(), this->parser_.size()).c_str());
+          }
           // After "SOF mid-frame" the frame now starting may be the real reply.
           if (!this->parser_.busy())
             this->reply_failed_("Corrupted reply");
@@ -427,6 +428,7 @@ class AirconClimate : public PollingComponent, public climate::Climate, public u
   // attempt limit. Called on timeout and as soon as a corrupted reply arrives,
   // so a corrupted reply doesn't cost a full timeout.
   void reply_failed_(const char *why) {
+    (void) why;  // only used by log lines, which may be compiled out
     if (!this->awaiting_)
       return;
     Pending &p = this->queue_.front();
