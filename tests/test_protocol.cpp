@@ -237,12 +237,21 @@ static void test_parser() {
     CHECK(p.size() == 82);
     CHECK(p.data()[40] == 0xF4);
   }
-  {  // our own command frames are rejected (different header), not misparsed
+  {  // our own frames echoed back are recognised, not misparsed
     FrameParser p;
     int frames = 0, drops = 0;
     feed_all(p, build_query(), &frames, &drops);
+    Command c;
+    c.set(FIELD_TEMP, 72);
+    feed_all(p, c.frame(), &frames, &drops);
     CHECK(frames == 0);
-    CHECK(drops == 1);
+    CHECK(drops == 2);
+    CHECK(p.dropped_echo());
+    // a real error afterwards clears the echo flag
+    auto bad = make_response(0x49, CMD_QUERY, 0x11);
+    bad[30] ^= 1;
+    feed_all(p, bad);
+    CHECK(!p.dropped_echo());
   }
   {  // bad checksum
     FrameParser p;

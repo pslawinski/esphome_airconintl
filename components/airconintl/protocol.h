@@ -271,6 +271,9 @@ class FrameParser {
   const char *error() const { return error_; }
   // Number of bytes in the frame that was dropped by the last DROPPED result.
   size_t dropped_size() const { return dropped_size_; }
+  // True if the last DROPPED result was our own frame echoed back. That's
+  // normal on some adapters and not an error.
+  bool dropped_echo() const { return echo_; }
 
  private:
   Result push_(uint8_t b) {
@@ -281,6 +284,7 @@ class FrameParser {
   }
 
   Result drop_(const char *why) {
+    echo_ = false;
     error_ = why;
     dropped_size_ = len_;
     in_frame_ = false;
@@ -291,6 +295,13 @@ class FrameParser {
     static const uint8_t HDR[16] = {0xF4, 0xF5, 0x01, 0x40, 0x00, 0x01, 0x00, 0xFE,
                                     0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x01};
     const size_t n = len_;
+    // Our own transmissions (header 00 40 ...) come back on RS485 adapters
+    // that don't disable their receiver while sending.
+    if (n >= 4 && buf_[2] == 0x00 && buf_[3] == 0x40) {
+      Result r = drop_("Echo of our own frame");
+      echo_ = true;
+      return r;
+    }
     if (n < MIN_FRAME_SIZE)
       return drop_("Runt frame");
     if (n != static_cast<size_t>(buf_[4]) + 9)
@@ -322,6 +333,7 @@ class FrameParser {
   bool esc_{false};
   const char *error_{nullptr};
   size_t dropped_size_{0};
+  bool echo_{false};
 };
 
 }  // namespace proto

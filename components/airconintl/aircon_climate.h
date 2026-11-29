@@ -111,6 +111,10 @@ class AirconClimate : public PollingComponent, public climate::Climate, public u
           this->handle_frame_(this->parser_.data(), this->parser_.size());
           break;
         case proto::FrameParser::DROPPED:
+          if (this->parser_.dropped_echo()) {
+            ESP_LOGV(TAG, "Ignored echo of our own frame");
+            break;
+          }
           this->rx_errors_++;
           ESP_LOGW(TAG, "%s; dropped %u-byte frame (%u RX errors so far)", this->parser_.error(),
                    (unsigned) this->parser_.dropped_size(), (unsigned) this->rx_errors_);
@@ -123,7 +127,8 @@ class AirconClimate : public PollingComponent, public climate::Climate, public u
     if (got_bytes) {
       this->last_rx_ms_ = now;
     } else if (this->parser_.busy() && now - this->last_rx_ms_ > RX_STALL_MS) {
-      size_t n = this->parser_.reset();
+      const size_t n = this->parser_.reset();
+      (void) n;  // only used by the log line, which may be compiled out
       this->rx_errors_++;
       ESP_LOGW(TAG, "RX stalled mid-frame; discarded %u bytes", (unsigned) n);
     }

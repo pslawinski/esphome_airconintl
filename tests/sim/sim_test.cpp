@@ -165,9 +165,12 @@ struct FakeUart : uart::UARTComponent {
   std::deque<std::pair<uint32_t, uint8_t>> rx;  // (time available, byte)
   size_t rx_capacity = 256;                     // like the ESPHome RX buffer
   int overflowed = 0;
+  bool echo = false;  // adapter that hears its own transmissions
 
   void write_array(const uint8_t *d, size_t n) override {
     for (size_t i = 0; i < n; i++) {
+      if (echo)
+        rx.push_back({g_now, d[i]});
       tx_partial.push_back(d[i]);
       size_t k = tx_partial.size();
       if (k >= 2 && tx_partial[k - 2] == 0xF4 && tx_partial[k - 1] == 0xFB) {
@@ -535,6 +538,22 @@ static void test_rx_overflow_from_long_block() {
   CHECK(r.ac->current_temperature == 25.0f);
 }
 
+static void test_echoing_adapter() {
+  printf("adapter echoes our own frames\n");
+  reset_logs();
+  Rig r;
+  r.uart.echo = true;
+  r.run(4000);
+  auto c = r.call();
+  c.set_mode(climate::CLIMATE_MODE_HEAT);
+  c.set_target_temperature(20.0f);  // 68F
+  c.perform();
+  r.run(8000);
+  CHECK(r.unit.mode == proto::MODE_HEAT && r.unit.temp == 68 && r.unit.power == 1);
+  CHECK(r.ac->mode == climate::CLIMATE_MODE_HEAT);
+  CHECK(r.errors_logged() == 0);
+}
+
 int main(int argc, char **argv) {
   g_verbose = argc > 1;
   test_boot_asserts_unit_and_polls();
@@ -550,6 +569,7 @@ int main(int argc, char **argv) {
   test_off_and_presets();
   test_long_status_and_celsius();
   test_rx_overflow_from_long_block();
+  test_echoing_adapter();
   printf("%d checks, %d failures\n", checks, failures);
   return failures ? 1 : 0;
 }
