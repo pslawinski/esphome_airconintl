@@ -3,13 +3,17 @@ esphome:
   friendly_name: garage_ac
 
 external_components:
-  - source: github://pslawinski/esphome_airconintl@packaging
+  - source: github://pslawinski/esphome_airconintl@refactor
 
 uart:
   tx_pin: 1
   rx_pin: 3
   baud_rate: 9600
-  debug:
+  # 1 KB holds ~1 s of traffic, so a busy loop() can't overflow it.
+  rx_buffer_size: 1024
+  # uart debug logs every byte and slows loop() down on an ESP8266; enable only
+  # while debugging.
+  # debug:
 
 climate:
   - platform: airconintl
@@ -47,17 +51,18 @@ esp8266:
 
 # Enable logging
 logger:
-  level: VERBOSE
+  # VERBOSE also logs every frame sent and received.
+  level: DEBUG
   baud_rate: 0
   
 # Enable Home Assistant API
 api:
   encryption:
-    key: "1582jQcjZD+C7vt193Cq8MAnVHaQTZKp/PlPveW22Z0="
+    key: !secret garage_ac_api_key
 
 ota:
   - platform: esphome
-    password: "4b75164a7040a860a6cb59266d9dcd9e"
+    password: !secret garage_ac_ota_password
 
 wifi:
   ssid: !secret wifi_ssid
@@ -68,6 +73,6 @@ wifi:
   # Enable fallback hotspot (captive portal) in case wifi connection fails
   ap:
     ssid: "Garage-Ac Fallback Hotspot"
-    password: "pLWgQiIbKX2w"
+    password: !secret garage_ac_ap_password
 
 captive_portal:
