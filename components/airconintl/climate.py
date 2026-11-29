@@ -32,6 +32,7 @@ CONF_TEMPERATURE_UNIT = "temperature_unit"
 CONF_RE_PIN = "re_pin"
 CONF_DE_PIN = "de_pin"
 CONF_COMBINE_COMMANDS = "combine_commands"
+CONF_RECEIVER_ALWAYS_ON = "receiver_always_on"
 
 airconintl_ns = cg.esphome_ns.namespace("airconintl")
 AirconClimate = airconintl_ns.class_("AirconClimate", cg.PollingComponent, climate.Climate, uart.UARTDevice)
@@ -45,6 +46,9 @@ CONFIG_SCHEMA = cv.All(
             # Send all changes from one Home Assistant action in a single frame.
             # Set to false to send each change as its own frame instead.
             cv.Optional(CONF_COMBINE_COMMANDS, default=True): cv.boolean,
+            # Keep the RS485 receiver enabled while transmitting (re_pin stays
+            # low). Our own frames are then heard and ignored.
+            cv.Optional(CONF_RECEIVER_ALWAYS_ON, default=False): cv.boolean,
             cv.Optional(CONF_COMPRESSOR_FREQUENCY): sensor.sensor_schema(
                 unit_of_measurement=UNIT_HERTZ,
                 accuracy_decimals=0,
@@ -129,6 +133,7 @@ async def to_code(config):
 
     cg.add(var.set_temperature_unit(config[CONF_TEMPERATURE_UNIT]))
     cg.add(var.set_combine_commands(config[CONF_COMBINE_COMMANDS]))
+    cg.add(var.set_receiver_always_on(config[CONF_RECEIVER_ALWAYS_ON]))
 
     if CONF_COMPRESSOR_FREQUENCY in config:
         sens = await sensor.new_sensor(config[CONF_COMPRESSOR_FREQUENCY])

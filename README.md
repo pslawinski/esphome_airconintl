@@ -50,6 +50,7 @@ climate:
 - `re_pin`: GPIO pin for RS485 receive enable (optional, for RS485 control).
 - `de_pin`: GPIO pin for RS485 transmit enable (optional, for RS485 control).
 - `combine_commands`: Send all changes from one Home Assistant action in a single frame (default: `true`). Set to `false` to send each change as its own frame, the way the original dongle did.
+- `receiver_always_on`: Keep the RS485 receiver enabled while transmitting, so `re_pin` never goes high (default: `false`). Useful for checking whether `re_pin` switching is involved in lost bytes. Our own frames are then heard back and ignored.
 - `update_interval`: How often to poll the unit for status (default: `5s`).
 
 On an ESP8266, use the hardware UART (`tx_pin: 1`, `rx_pin: 3`, with `logger: baud_rate: 0`) and set `rx_buffer_size: 1024` under `uart:`. The default 256-byte buffer only covers about a quarter second of traffic at 9600 baud, which WiFi can occasionally block `loop()` for.

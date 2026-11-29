@@ -37,6 +37,8 @@ class AirconClimate : public PollingComponent, public climate::Climate, public u
   static const uint32_t RX_STALL_MS = 500;
   // Set commands are retried; status requests are not (the next poll retries).
   static const uint8_t MAX_SET_ATTEMPTS = 3;
+  // A status request is retried once if its reply arrives corrupted or not at all.
+  static const uint8_t MAX_QUERY_ATTEMPTS = 2;
   static const size_t MAX_QUEUE = 12;
   // Most bytes to process per loop() call, so a babbling bus can't starve
   // WiFi on an ESP8266. 256 bytes is ~270 ms of traffic at 9600 baud.
@@ -52,6 +54,7 @@ class AirconClimate : public PollingComponent, public climate::Climate, public u
 
   void set_temperature_unit(const std::string &unit) { this->fahrenheit_ = (unit == "F"); }
   void set_combine_commands(bool combine) { this->combine_commands_ = combine; }
+  void set_receiver_always_on(bool on) { this->receiver_always_on_ = on; }
   void set_compressor_frequency_sensor(sensor::Sensor *s) { this->compressor_frequency_ = s; }
   void set_compressor_frequency_setting_sensor(sensor::Sensor *s) { this->compressor_frequency_setting_ = s; }
   void set_compressor_frequency_send_sensor(sensor::Sensor *s) { this->compressor_frequency_send_ = s; }
@@ -71,6 +74,7 @@ class AirconClimate : public PollingComponent, public climate::Climate, public u
     ESP_LOGCONFIG(TAG, "Aircon International / Hisense climate:");
     ESP_LOGCONFIG(TAG, "  Temperature unit: %s", this->fahrenheit_ ? "F" : "C");
     ESP_LOGCONFIG(TAG, "  Combine commands: %s", YESNO(this->combine_commands_));
+    ESP_LOGCONFIG(TAG, "  Receiver always on: %s", YESNO(this->receiver_always_on_));
     LOG_PIN("  RE pin: ", this->re_pin_);
     LOG_PIN("  DE pin: ", this->de_pin_);
     LOG_UPDATE_INTERVAL(this);
@@ -122,6 +126,9 @@ class AirconClimate : public PollingComponent, public climate::Climate, public u
                    (unsigned) (millis() - this->last_tx_ms_));
           if (this->parser_.dropped_size() == this->parser_.size())
             ESP_LOGW(TAG, "  %s", hex_(this->parser_.data(), this->parser_.size()).c_str());
+          // After "SOF mid-frame" the frame now starting may be the real reply.
+          if (!this->parser_.busy())
+            this->reply_failed_("Corrupted reply");
           break;
         default:
           break;
@@ -135,6 +142,7 @@ class AirconClimate : public PollingComponent, public climate::Climate, public u
       (void) n;  // only used by the log line, which may be compiled out
       this->rx_errors_++;
       ESP_LOGW(TAG, "RX stalled mid-frame; discarded %u bytes", (unsigned) n);
+      this->reply_failed_("Incomplete reply");
     }
     this->service_queue_(now);
 
@@ -387,23 +395,9 @@ class AirconClimate : public PollingComponent, public climate::Climate, public u
 
   void service_queue_(uint32_t now) {
     if (this->awaiting_) {
-      if (now - this->sent_ms_ < RESPONSE_TIMEOUT_MS)
-        return;
-      Pending &p = this->queue_.front();
-      this->awaiting_ = false;
-      this->timeouts_++;
-      if (p.query) {
-        ESP_LOGW(TAG, "No response to status request");
-        this->queue_.pop_front();
-      } else if (p.attempts >= MAX_SET_ATTEMPTS) {
-        ESP_LOGE(TAG, "No response after %u attempts; giving up on: %s", (unsigned) p.attempts,
-                 describe_(p.cmd).c_str());
-        this->queue_.pop_front();
-        // Our optimistic state may now be wrong; get the real state.
-        this->enqueue_query_();
-      } else {
-        ESP_LOGW(TAG, "No response (attempt %u of %u); will retry: %s", (unsigned) p.attempts,
-                 (unsigned) MAX_SET_ATTEMPTS, describe_(p.cmd).c_str());
+      if (now - this->sent_ms_ >= RESPONSE_TIMEOUT_MS) {
+        this->timeouts_++;
+        this->reply_failed_("No response");
       }
       return;
     }
@@ -429,11 +423,42 @@ class AirconClimate : public PollingComponent, public climate::Climate, public u
     this->last_tx_ms_ = this->sent_ms_;
   }
 
+  // The request in flight got no usable reply: retry it, or give up after the
+  // attempt limit. Called on timeout and as soon as a corrupted reply arrives,
+  // so a corrupted reply doesn't cost a full timeout.
+  void reply_failed_(const char *why) {
+    if (!this->awaiting_)
+      return;
+    Pending &p = this->queue_.front();
+    this->awaiting_ = false;
+    const uint8_t max = p.query ? MAX_QUERY_ATTEMPTS : MAX_SET_ATTEMPTS;
+    if (p.attempts < max) {
+      if (p.query) {
+        ESP_LOGD(TAG, "%s to status request; retrying", why);
+      } else {
+        ESP_LOGW(TAG, "%s (attempt %u of %u); retrying: %s", why, (unsigned) p.attempts, (unsigned) max,
+                 describe_(p.cmd).c_str());
+      }
+      return;
+    }
+    if (p.query) {
+      ESP_LOGW(TAG, "%s to status request after %u attempts", why, (unsigned) p.attempts);
+      this->queue_.pop_front();
+    } else {
+      ESP_LOGE(TAG, "%s after %u attempts; giving up on: %s", why, (unsigned) p.attempts, describe_(p.cmd).c_str());
+      this->queue_.pop_front();
+      // Our optimistic state may now be wrong; get the real state.
+      this->enqueue_query_();
+    }
+  }
+
   void transmit_(const std::vector<uint8_t> &frame) {
     ESP_LOGV(TAG, "TX %s", hex_(frame.data(), frame.size()).c_str());
     if (this->de_pin_ != nullptr)
       this->de_pin_->digital_write(true);
-    if (this->re_pin_ != nullptr)
+    // With receiver_always_on we hear our own frame; the parser recognises
+    // and ignores the echo.
+    if (this->re_pin_ != nullptr && !this->receiver_always_on_)
       this->re_pin_->digital_write(true);
     this->write_array(frame.data(), frame.size());
     this->flush();  // blocks until the last byte is on the wire
@@ -727,6 +752,7 @@ class AirconClimate : public PollingComponent, public climate::Climate, public u
 
   bool fahrenheit_{true};
   bool combine_commands_{true};
+  bool receiver_always_on_{false};
 
   proto::FrameParser parser_;
   Device_Status status_{};

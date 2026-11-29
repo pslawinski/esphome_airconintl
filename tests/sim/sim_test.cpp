@@ -160,6 +160,22 @@ struct FakeUnit {
   }
 };
 
+// ---------------------------------------------------------------- fake pin
+struct FakePin : GPIOPin {
+  bool level = false;
+  int rises = 0;
+  void setup() override {}
+  void pin_mode(gpio::Flags) override {}
+  gpio::Flags get_flags() const override { return gpio::FLAG_OUTPUT; }
+  bool digital_read() override { return level; }
+  void digital_write(bool v) override {
+    if (v && !level)
+      rises++;
+    level = v;
+  }
+  size_t dump_summary(char *buf, size_t len) const override { return snprintf(buf, len, "fake"); }
+};
+
 // ---------------------------------------------------------------- fake uart
 struct FakeUart : uart::UARTComponent {
   FakeUnit *unit;
@@ -168,10 +184,11 @@ struct FakeUart : uart::UARTComponent {
   size_t rx_capacity = 256;                     // like the ESPHome RX buffer
   int overflowed = 0;
   bool echo = false;  // adapter that hears its own transmissions
+  FakePin *re = nullptr;  // if set, the echo is only heard while /RE is low
 
   void write_array(const uint8_t *d, size_t n) override {
     for (size_t i = 0; i < n; i++) {
-      if (echo)
+      if (echo && (re == nullptr || !re->level))
         rx.push_back({g_now, d[i]});
       tx_partial.push_back(d[i]);
       size_t k = tx_partial.size();
@@ -241,12 +258,18 @@ struct Rig {
   uint32_t loop_period = 16;
   uint32_t next_update = 5000;
 
-  explicit Rig(bool fahrenheit = true, bool combine = true) {
+  FakePin re_pin, de_pin;
+
+  explicit Rig(bool fahrenheit = true, bool combine = true, bool receiver_always_on = false) {
     uart.unit = &unit;
+    uart.re = &re_pin;
     ac = new AirconClimate();
     ac->set_uart_parent(&uart);
     ac->set_temperature_unit(fahrenheit ? "F" : "C");
     ac->set_combine_commands(combine);
+    ac->set_receiver_always_on(receiver_always_on);
+    ac->set_re_pin(&re_pin);
+    ac->set_de_pin(&de_pin);
     ac->setup();
   }
   void run(uint32_t ms) {
@@ -575,6 +598,50 @@ static void test_setpoint_reported_in_celsius() {
   CHECK(roundf(r.ac->target_temperature * 1.8f + 32) == 68);
 }
 
+static void test_corrupted_reply_retried_quickly() {
+  printf("corrupted status reply is retried right away\n");
+  reset_logs();
+  Rig r;
+  r.run(4000);
+  r.unit.temp = 80;
+  r.unit.drop_byte_in_next = 40;
+  int q = r.unit.queries;
+  while (r.unit.queries == q)
+    r.run(16);
+  uint32_t t0 = g_now;
+  while (r.unit.queries == q + 1 && g_now - t0 < 10000)
+    r.run(16);
+  CHECK(g_now - t0 < 2000);  // retry well before the old 3 s timeout + 5 s poll
+  r.run(500);
+  CHECK(roundf(r.ac->target_temperature * 1.8f + 32) == 80);
+  bool no_response = false;
+  for (auto &l : g_logs)
+    if (l.find("No response") != std::string::npos)
+      no_response = true;
+  CHECK(!no_response);
+}
+
+static void test_receiver_always_on() {
+  printf("receiver_always_on keeps /RE low\n");
+  reset_logs();
+  Rig r(true, true, true);
+  r.uart.echo = true;
+  r.run(4000);
+  auto c = r.call();
+  c.set_mode(climate::CLIMATE_MODE_COOL);
+  c.perform();
+  r.run(8000);
+  CHECK(r.re_pin.rises == 0);
+  CHECK(r.de_pin.rises >= 3);
+  CHECK(r.unit.mode == proto::MODE_COOL && r.unit.power == 1);
+  CHECK(r.errors_logged() == 0);
+  // Default: /RE goes high while transmitting, so no echo is heard.
+  Rig d;
+  d.uart.echo = true;
+  d.run(4000);
+  CHECK(d.re_pin.rises >= 2);
+}
+
 int main(int argc, char **argv) {
   g_verbose = argc > 1;
   test_boot_asserts_unit_and_polls();
@@ -592,6 +659,8 @@ int main(int argc, char **argv) {
   test_rx_overflow_from_long_block();
   test_echoing_adapter();
   test_setpoint_reported_in_celsius();
+  test_corrupted_reply_retried_quickly();
+  test_receiver_always_on();
   printf("%d checks, %d failures\n", checks, failures);
   return failures ? 1 : 0;
 }
