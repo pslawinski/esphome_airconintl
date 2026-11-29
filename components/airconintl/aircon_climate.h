@@ -1,780 +1,717 @@
 #pragma once
 
-#define DEBUG_LOGGING 0
-
-#include "esphome.h"
-// Include global define
-#include "esphome/core/defines.h"
-
 #include "esphome/core/component.h"
-#include "esphome/core/log.h"
 #include "esphome/core/gpio.h"
+#include "esphome/core/hal.h"
+#include "esphome/core/helpers.h"
+#include "esphome/core/log.h"
 #include "esphome/components/uart/uart.h"
 #include "esphome/components/climate/climate.h"
 #include "esphome/components/sensor/sensor.h"
 
-#include <deque>
-#include <string>
-#include <queue>
+#include <cmath>
+#include <cstdio>
 #include <cstring>
-#include <vector>
+#include <deque>
 
-#include "messages.h"
+#include "protocol.h"
 #include "device_status.h"
 
-namespace esphome
-{
-    namespace airconintl
-    {
+namespace esphome {
+namespace airconintl {
 
-        using climate::ClimateCall;
-        using climate::ClimateFanMode;
-        using climate::ClimateMode;
-        using climate::ClimatePreset;
-        using climate::ClimateSwingMode;
-        using climate::ClimateTraits;
-        using esphome::PollingComponent;
-        using sensor::Sensor;
-        using uart::UARTDevice;
+static const char *const TAG = "aircon_climate";
 
-        class AirconClimate : public esphome::PollingComponent, public climate::Climate, public uart::UARTDevice
-        {
-        public:
-            AirconClimate() {
-                mode = climate::CLIMATE_MODE_OFF;
-                fan_mode = climate::CLIMATE_FAN_AUTO;
-                swing_mode = climate::CLIMATE_SWING_OFF;
-                preset = climate::CLIMATE_PRESET_NONE;
-                current_temperature = 20.0f;
-                target_temperature = 22.0f;
-            }
+class AirconClimate : public PollingComponent, public climate::Climate, public uart::UARTDevice {
+ public:
+  // ---- Timing. These favour reliability over speed. ----
+  // Minimum time between the start of two transmissions. Carried over from the
+  // original implementation, which settled on 1.5 s empirically.
+  static const uint32_t MIN_SEND_INTERVAL_MS = 1500;
+  // How long to wait for any valid frame back after sending.
+  static const uint32_t RESPONSE_TIMEOUT_MS = 3000;
+  // Don't start transmitting until the bus has been quiet this long.
+  static const uint32_t BUS_QUIET_MS = 20;
+  // Drop a partial frame only after this long with *no bytes waiting*. This is
+  // measured while the RX buffer is empty, so a slow loop() can't trigger it.
+  static const uint32_t RX_STALL_MS = 500;
+  // Set commands are retried; status requests are not (the next poll retries).
+  static const uint8_t MAX_SET_ATTEMPTS = 3;
+  static const size_t MAX_QUEUE = 12;
+  // Most bytes to process per loop() call, so a babbling bus can't starve
+  // WiFi on an ESP8266. 256 bytes is ~270 ms of traffic at 9600 baud.
+  static const size_t RX_BYTES_PER_LOOP = 256;
 
-            void dump_config() override {};
-            void set_temperature_unit(const std::string &unit) {
-                if (this->temperature_unit != unit) {
-                    this->temperature_unit = unit;
-                    if (unit == "F") {
-                        std::vector<uint8_t> msg(temp_to_F, temp_to_F + sizeof(temp_to_F));
-                        send_message("Switch to Fahrenheit", msg);
-                    } else if (unit == "C") {
-                        std::vector<uint8_t> msg(temp_to_C, temp_to_C + sizeof(temp_to_C));
-                        send_message("Switch to Celsius", msg);
-                    }
-                }
-            }
-            void set_compressor_frequency_sensor(Sensor *sensor) { this->compressor_frequency = sensor; }
-            void set_compressor_frequency_setting_sensor(Sensor *sensor) { this->compressor_frequency_setting = sensor; }
-            void set_compressor_frequency_send_sensor(Sensor *sensor) { this->compressor_frequency_send = sensor; }
-            void set_outdoor_temperature_sensor(Sensor *sensor) { this->outdoor_temperature = sensor; }
-            void set_outdoor_condenser_temperature_sensor(Sensor *sensor) { this->outdoor_condenser_temperature = sensor; }
-            void set_compressor_exhaust_temperature_sensor(Sensor *sensor) { this->compressor_exhaust_temperature = sensor; }
-            void set_target_exhaust_temperature_sensor(Sensor *sensor) { this->target_exhaust_temperature = sensor; }
-            void set_indoor_pipe_temperature_sensor(Sensor *sensor) { this->indoor_pipe_temperature = sensor; }
-            void set_indoor_humidity_setting_sensor(Sensor *sensor) { this->indoor_humidity_setting = sensor; }
-            void set_indoor_humidity_status_sensor(Sensor *sensor) { this->indoor_humidity_status = sensor; }
-            void set_re_pin(GPIOPin *pin) { this->re_pin = pin; }
-            void set_de_pin(GPIOPin *pin) { this->de_pin = pin; }
+  AirconClimate() {
+    this->mode = climate::CLIMATE_MODE_OFF;
+    this->fan_mode = climate::CLIMATE_FAN_AUTO;
+    this->swing_mode = climate::CLIMATE_SWING_OFF;
+    this->preset = climate::CLIMATE_PRESET_NONE;
+    this->target_temperature = 22.0f;
+  }
 
-            void setup() override
-            {
-                // Clear any buffered RX data from startup
-                while (available()) {
-                    read();
-                }
-                // Setup RS485 pins if configured
-                if (re_pin != nullptr) {
-                    re_pin->setup();
-                    re_pin->digital_write(true); // Disable receive (idle)
-                }
-                if (de_pin != nullptr) {
-                    de_pin->setup();
-                    de_pin->digital_write(false); // Disable transmit (idle)
-                }
-                // idle_until = millis() + 10000; // Idle 10 seconds at startup
-                request_update();
-            }
+  void set_temperature_unit(const std::string &unit) { this->fahrenheit_ = (unit == "F"); }
+  void set_combine_commands(bool combine) { this->combine_commands_ = combine; }
+  void set_compressor_frequency_sensor(sensor::Sensor *s) { this->compressor_frequency_ = s; }
+  void set_compressor_frequency_setting_sensor(sensor::Sensor *s) { this->compressor_frequency_setting_ = s; }
+  void set_compressor_frequency_send_sensor(sensor::Sensor *s) { this->compressor_frequency_send_ = s; }
+  void set_outdoor_temperature_sensor(sensor::Sensor *s) { this->outdoor_temperature_ = s; }
+  void set_outdoor_condenser_temperature_sensor(sensor::Sensor *s) { this->outdoor_condenser_temperature_ = s; }
+  void set_compressor_exhaust_temperature_sensor(sensor::Sensor *s) { this->compressor_exhaust_temperature_ = s; }
+  void set_target_exhaust_temperature_sensor(sensor::Sensor *s) { this->target_exhaust_temperature_ = s; }
+  void set_indoor_pipe_temperature_sensor(sensor::Sensor *s) { this->indoor_pipe_temperature_ = s; }
+  void set_indoor_humidity_setting_sensor(sensor::Sensor *s) { this->indoor_humidity_setting_ = s; }
+  void set_indoor_humidity_status_sensor(sensor::Sensor *s) { this->indoor_humidity_status_ = s; }
+  void set_re_pin(GPIOPin *pin) { this->re_pin_ = pin; }
+  void set_de_pin(GPIOPin *pin) { this->de_pin_ = pin; }
 
-            void loop() override
-            {
-                volatile int msg_size = 0;
-                while (available())
-                {
-                    last_read_time = millis();
-                    msg_size = get_response(read(), uart_buf);
-                    if (msg_size > 0 && (size_t)msg_size == sizeof(Device_Status))
-                    {
-                        ESP_LOGD(
-                            "aircon_climate",
-                            "compf: %d compf_set: %d compf_snd: %d",
-                            ((Device_Status *)uart_buf)->compressor_frequency,
-                            ((Device_Status *)uart_buf)->compressor_frequency_setting,
-                            ((Device_Status *)uart_buf)->compressor_frequency_send);
+  float get_setup_priority() const override { return setup_priority::DATA; }
 
-                        ESP_LOGD(
-                            "aircon_climate",
-                            "out_temp: %d out_cond_temp: %d comp_exh_temp: %d comp_exh_temp_tgt: %d",
-                            ((Device_Status *)uart_buf)->outdoor_temperature,
-                            ((Device_Status *)uart_buf)->outdoor_condenser_temperature,
-                            ((Device_Status *)uart_buf)->compressor_exhaust_temperature,
-                            ((Device_Status *)uart_buf)->target_exhaust_temperature);
+  void dump_config() override {
+    ESP_LOGCONFIG(TAG, "Aircon International / Hisense climate:");
+    ESP_LOGCONFIG(TAG, "  Temperature unit: %s", this->fahrenheit_ ? "F" : "C");
+    ESP_LOGCONFIG(TAG, "  Combine commands: %s", YESNO(this->combine_commands_));
+    LOG_PIN("  RE pin: ", this->re_pin_);
+    LOG_PIN("  DE pin: ", this->de_pin_);
+    LOG_UPDATE_INTERVAL(this);
+  }
 
-                        ESP_LOGD(
-                            "aircon_climate",
-                            "indoor_pipe_temp %d",
-                            ((Device_Status *)uart_buf)->indoor_pipe_temperature);
-
-                        ESP_LOGD(
-                            "aircon_climate",
-                            "indor_humid_set: %d indoor_humid: %d",
-                            ((Device_Status *)uart_buf)->indoor_humidity_setting,
-                            ((Device_Status *)uart_buf)->indoor_humidity_status);
-
-                        ESP_LOGD(
-                            "aircon_climate",
-                            "wind_status: %d direction_status: %d run_status: %d mode_status: %d",
-                            ((Device_Status *)uart_buf)->wind_status,
-                            ((Device_Status *)uart_buf)->direction_status,
-                            ((Device_Status *)uart_buf)->run_status,
-                            ((Device_Status *)uart_buf)->mode_status);
-
-                        ESP_LOGD(
-                            "aircon_climate",
-                            "indoor_temp_set: %d indoor_temp_stat: %d",
-                            ((Device_Status *)uart_buf)->indoor_temperature_setting,
-                            ((Device_Status *)uart_buf)->indoor_temperature_status);
-
-                        ESP_LOGD(
-                            "aircon_climate",
-                            "left_right: %d up_down: %d",
-                            ((Device_Status *)uart_buf)->left_right,
-                            ((Device_Status *)uart_buf)->up_down);
-
-                        // Some AEH-W4A1 units report indoor_temperature_setting/status in
-                        // Fahrenheit, others already in Celsius. Use the same temperature_unit
-                        // flag that already controls which command templates (C or F) are sent,
-                        // so both variants are handled correctly.
-                        float tgt_temp, curr_temp;
-                        if (temperature_unit == "F")
-                        {
-                            tgt_temp = (((Device_Status *)uart_buf)->indoor_temperature_setting - 32) * 0.5556f;
-                            curr_temp = (((Device_Status *)uart_buf)->indoor_temperature_status - 32) * 0.5556f;
-                        }
-                        else
-                        {
-                            tgt_temp = ((Device_Status *)uart_buf)->indoor_temperature_setting;
-                            curr_temp = ((Device_Status *)uart_buf)->indoor_temperature_status;
-                        }
-
-                        if (tgt_temp > 7 && tgt_temp < 33)
-                            target_temperature = tgt_temp;
-
-                        if (curr_temp > 1 && curr_temp < 49)
-                            current_temperature = curr_temp;
-
-                        // See if the system is actively running
-                        bool comp_running = false;
-                        if (((Device_Status *)uart_buf)->compressor_frequency > 0)
-                        {
-                            comp_running = true;
-                        }
-
-                        if (((Device_Status *)uart_buf)->left_right && ((Device_Status *)uart_buf)->up_down)
-                            swing_mode = climate::CLIMATE_SWING_BOTH;
-                        else if (((Device_Status *)uart_buf)->left_right)
-                            swing_mode = climate::CLIMATE_SWING_HORIZONTAL;
-                        else if (((Device_Status *)uart_buf)->up_down)
-                            swing_mode = climate::CLIMATE_SWING_VERTICAL;
-                        else
-                            swing_mode = climate::CLIMATE_SWING_OFF;
-
-                        if (((Device_Status *)uart_buf)->run_status == 0)
-                        {
-                            mode = climate::CLIMATE_MODE_OFF;
-                            action = climate::CLIMATE_ACTION_OFF;
-                        }
-                        else if (((Device_Status *)uart_buf)->mode_status == 0)
-                        {
-                            mode = climate::CLIMATE_MODE_FAN_ONLY;
-                            action = climate::CLIMATE_ACTION_FAN;
-                        }
-                        else if (((Device_Status *)uart_buf)->mode_status == 1)
-                        {
-                            mode = climate::CLIMATE_MODE_HEAT;
-                            if (comp_running)
-                            {
-                                action = climate::CLIMATE_ACTION_HEATING;
-                            }
-                            else
-                            {
-                                action = climate::CLIMATE_ACTION_IDLE;
-                            }
-                        }
-                        else if (((Device_Status *)uart_buf)->mode_status == 2)
-                        {
-                            mode = climate::CLIMATE_MODE_COOL;
-                            if (comp_running)
-                            {
-                                action = climate::CLIMATE_ACTION_COOLING;
-                            }
-                            else
-                            {
-                                action = climate::CLIMATE_ACTION_IDLE;
-                            }
-                        }
-                        else if (((Device_Status *)uart_buf)->mode_status == 3)
-                        {
-                            mode = climate::CLIMATE_MODE_DRY;
-                            if (comp_running)
-                            {
-                                action = climate::CLIMATE_ACTION_DRYING;
-                            }
-                            else
-                            {
-                                action = climate::CLIMATE_ACTION_IDLE;
-                            }
-                        }
-
-                        if (((Device_Status *)uart_buf)->wind_status == 18)
-                        {
-                            fan_mode = climate::CLIMATE_FAN_HIGH;
-                        }
-                        else if (((Device_Status *)uart_buf)->wind_status == 14)
-                        {
-                            fan_mode = climate::CLIMATE_FAN_MEDIUM;
-                        }
-                        else if (((Device_Status *)uart_buf)->wind_status == 10)
-                        {
-                            fan_mode = climate::CLIMATE_FAN_LOW;
-                        }
-                        else if (((Device_Status *)uart_buf)->wind_status == 2)
-                        {
-                            fan_mode = climate::CLIMATE_FAN_QUIET;
-                        }
-                        else if (((Device_Status *)uart_buf)->wind_status == 0)
-                        {
-                            fan_mode = climate::CLIMATE_FAN_AUTO;
-                        }
-
-                        // Save target temperature since it gets messed up by the mode switch command
-                        if (this->mode == climate::CLIMATE_MODE_COOL && target_temperature > 0)
-                        {
-                            cool_tgt_temp = target_temperature;
-                        }
-                        else if (this->mode == climate::CLIMATE_MODE_HEAT && target_temperature > 0)
-                        {
-                            heat_tgt_temp = target_temperature;
-                        }
-
-                        send_state = IDLE;
-                        // Publish updated state to HA
-                        this->publish_state();
-                        // Clear any remaining bytes in UART buffer to avoid processing echoed sent messages
-                        while (available()) {
-                            read();
-                        }
-                    }
-                }
-
-                // Handle send state
-                if (send_state == WAITING_ACK && (millis() - send_timestamp > 3000)) {
-                    ESP_LOGE("aircon_climate", "UART ACK timeout for: %s", current_desc.empty() ? "unknown" : current_desc.c_str());
-                    // Set bus to idle
-                    if (de_pin != nullptr) de_pin->digital_write(false);
-                    if (re_pin != nullptr) re_pin->digital_write(true);
-                    // Clear RX buffer
-                    while (available()) {
-                        read();
-                    }
-                    send_state = IDLE;
-                    // Remove the failed message from queue
-                    if (!message_queue.empty()) message_queue.pop();
-                }
-                if (send_state == IDLE && !message_queue.empty() && (millis() - last_send_time >= 100) && (millis() - last_read_time >= 10) && (millis() >= idle_until)) {
-                    auto item = message_queue.front();
-                    ESP_LOGD("aircon_climate", "Sending: %s", item.description.c_str());
-                    // Set RS485 to transmit mode
-                    if (de_pin != nullptr) de_pin->digital_write(true);
-                    if (re_pin != nullptr) re_pin->digital_write(true);
-                    write_array(item.payload.data(), item.payload.size());
-                    flush();
-                    // Set RS485 back to receive mode
-                    if (de_pin != nullptr) de_pin->digital_write(false);
-                    if (re_pin != nullptr) re_pin->digital_write(false);
-                    current_desc = item.description;
-                    send_state = WAITING_ACK;
-                    send_timestamp = millis();
-                    last_send_time = millis();
-                    idle_until = millis() + 1500; // Idle 1.5 seconds before next transmission
-                    message_queue.pop();
-                }
-            }
-
-            void update() override
-            {
-                request_update();
-
-                // Publish climate state and update sensors periodically
-                this->publish_state();
-                set_sensor(compressor_frequency, ((Device_Status *)uart_buf)->compressor_frequency);
-                set_sensor(compressor_frequency_setting, ((Device_Status *)uart_buf)->compressor_frequency_setting);
-                set_sensor(compressor_frequency_send, ((Device_Status *)uart_buf)->compressor_frequency_send);
-                set_sensor(outdoor_temperature, ((Device_Status *)uart_buf)->outdoor_temperature);
-                set_sensor(outdoor_condenser_temperature, ((Device_Status *)uart_buf)->outdoor_condenser_temperature);
-                set_sensor(compressor_exhaust_temperature, ((Device_Status *)uart_buf)->compressor_exhaust_temperature);
-                set_sensor(target_exhaust_temperature, ((Device_Status *)uart_buf)->target_exhaust_temperature);
-                set_sensor(indoor_pipe_temperature, ((Device_Status *)uart_buf)->indoor_pipe_temperature);
-                set_sensor(indoor_humidity_setting, ((Device_Status *)uart_buf)->indoor_humidity_setting);
-                set_sensor(indoor_humidity_status, ((Device_Status *)uart_buf)->indoor_humidity_status);
-            }
-
-            // Patch the temperature byte (index 19, encoding = 2*tempC + 1, confirmed against
-            // every temp_XX_C template) and recompute the checksum (sum of bytes[2 .. size-5],
-            // stored big-endian at [size-4, size-3]) so a modified command still passes the
-            // AC's checksum check. Used to bake the real target temperature into mode_cool/
-            // mode_heat instead of relying on their hardcoded default (26C / 23C) followed by
-            // a separate Set Temperature command, which caused a brief visible overshoot.
-            void patch_temp_and_checksum(std::vector<uint8_t> &msg, uint8_t temp_c)
-            {
-                if (msg.size() < 48 || temp_c < 16 || temp_c > 32) return;
-                msg[19] = 2 * temp_c + 1;
-                uint16_t sum = 0;
-                for (size_t i = 2; i < msg.size() - 4; i++) sum += msg[i];
-                msg[msg.size() - 4] = (sum >> 8) & 0xFF;
-                msg[msg.size() - 3] = sum & 0xFF;
-            }
-
-            void control(const ClimateCall &call) override
-            {
-                ESP_LOGD("aircon_climate", "Control called");
-                if (call.get_mode().has_value())
-                {
-                    // Save target temperature since it gets messed up by the mode switch command
-                    if (this->mode == climate::CLIMATE_MODE_COOL && target_temperature > 0)
-                    {
-                        cool_tgt_temp = target_temperature;
-                    }
-                    else if (this->mode == climate::CLIMATE_MODE_HEAT && target_temperature > 0)
-                    {
-                        heat_tgt_temp = target_temperature;
-                    }
-
-                    // User requested mode change
-                    ClimateMode md = *call.get_mode();
-
-                    if (md != climate::CLIMATE_MODE_OFF && this->mode == climate::CLIMATE_MODE_OFF)
-                    {
-                        std::vector<uint8_t> msg(on, on + sizeof(on));
-                        ESP_LOGD("aircon_climate", "Enqueuing Power On");
-                        send_message("Power On", msg);
-                    }
-
-                    switch (md)
-                    {
-                    case climate::CLIMATE_MODE_OFF:
-                    {
-                        std::vector<uint8_t> msg(off, off + sizeof(off));
-                        ESP_LOGD("aircon_climate", "Enqueuing Power Off");
-                        send_message("Power Off", msg);
-                        break;
-                    }
-                    case climate::CLIMATE_MODE_COOL:
-                    {
-                        std::vector<uint8_t> msg(mode_cool, mode_cool + sizeof(mode_cool));
-                        patch_temp_and_checksum(msg, (uint8_t)roundf(cool_tgt_temp));
-                        ESP_LOGD("aircon_climate", "Enqueuing Set Mode to Cool");
-                        send_message("Set Mode to Cool", msg);
-                        break;
-                    }
-                    case climate::CLIMATE_MODE_HEAT:
-                    {
-                        std::vector<uint8_t> msg(mode_heat, mode_heat + sizeof(mode_heat));
-                        patch_temp_and_checksum(msg, (uint8_t)roundf(heat_tgt_temp));
-                        ESP_LOGD("aircon_climate", "Enqueuing Set Mode to Heat");
-                        send_message("Set Mode to Heat", msg);
-                        break;
-                    }
-                    case climate::CLIMATE_MODE_FAN_ONLY:
-                    {
-                        std::vector<uint8_t> msg(mode_fan, mode_fan + sizeof(mode_fan));
-                        ESP_LOGD("aircon_climate", "Enqueuing Set Mode to Fan");
-                        send_message("Set Mode to Fan", msg);
-                        break;
-                    }
-                    case climate::CLIMATE_MODE_DRY:
-                    {
-                        std::vector<uint8_t> msg(mode_dry, mode_dry + sizeof(mode_dry));
-                        ESP_LOGD("aircon_climate", "Enqueuing Set Mode to Dry");
-                        send_message("Set Mode to Dry", msg);
-                        break;
-                    }
-                    default:
-                        break;
-                    }
-
-                    // Publish updated state
-                    this->mode = md;
-                    this->publish_state();
-                }
-
-                if (call.get_target_temperature().has_value())
-                {
-                    // User requested target temperature change
-                    float temp = *call.get_target_temperature();
-
-                    set_temp(temp);
-
-                    // Send target temp to climate
-                    target_temperature = temp;
-                    this->publish_state();
-                }
-
-                if (call.get_fan_mode().has_value())
-                {
-                    ClimateFanMode fm = *call.get_fan_mode();
-                    switch (fm)
-                    {
-                    case climate::CLIMATE_FAN_AUTO:
-                    {
-                        std::vector<uint8_t> msg(speed_auto, speed_auto + sizeof(speed_auto));
-                        ESP_LOGD("aircon_climate", "Enqueuing Set Fan Speed to Auto");
-                        send_message("Set Fan Speed to Auto", msg);
-                        break;
-                    }
-                    case climate::CLIMATE_FAN_LOW:
-                    {
-                        std::vector<uint8_t> msg(speed_low, speed_low + sizeof(speed_low));
-                        ESP_LOGD("aircon_climate", "Enqueuing Set Fan Speed to Low");
-                        send_message("Set Fan Speed to Low", msg);
-                        break;
-                    }
-                    case climate::CLIMATE_FAN_MEDIUM:
-                    {
-                        std::vector<uint8_t> msg(speed_med, speed_med + sizeof(speed_med));
-                        ESP_LOGD("aircon_climate", "Enqueuing Set Fan Speed to Medium");
-                        send_message("Set Fan Speed to Medium", msg);
-                        break;
-                    }
-                    case climate::CLIMATE_FAN_HIGH:
-                    {
-                        std::vector<uint8_t> msg(speed_max, speed_max + sizeof(speed_max));
-                        ESP_LOGD("aircon_climate", "Enqueuing Set Fan Speed to High");
-                        send_message("Set Fan Speed to High", msg);
-                        break;
-                    }
-                    case climate::CLIMATE_FAN_QUIET:
-                    {
-                        std::vector<uint8_t> msg(speed_mute, speed_mute + sizeof(speed_mute));
-                        ESP_LOGD("aircon_climate", "Enqueuing Set Fan Speed to Quiet");
-                        send_message("Set Fan Speed to Quiet", msg);
-                        break;
-                    }
-                    default:
-                        break;
-                    }
-                    fan_mode = fm;
-                    this->publish_state();
-                }
-
-                if (call.get_swing_mode().has_value())
-                {
-                    ClimateSwingMode sm = *call.get_swing_mode();
-
-                    if (sm == climate::CLIMATE_SWING_OFF)
-                    {
-                        std::vector<uint8_t> vert_msg(vert_dir, vert_dir + sizeof(vert_dir));
-                        std::vector<uint8_t> hor_msg(hor_dir, hor_dir + sizeof(hor_dir));
-                        ESP_LOGD("aircon_climate", "Enqueuing Set Vertical Swing Off");
-                        ESP_LOGD("aircon_climate", "Enqueuing Set Horizontal Swing Off");
-                        send_message("Set Vertical Swing Off", vert_msg);
-                        send_message("Set Horizontal Swing Off", hor_msg);
-                    }
-                    else if (sm == climate::CLIMATE_SWING_BOTH)
-                    {
-                        std::vector<uint8_t> vert_msg(vert_swing, vert_swing + sizeof(vert_swing));
-                        std::vector<uint8_t> hor_msg(hor_swing, hor_swing + sizeof(hor_swing));
-                        ESP_LOGD("aircon_climate", "Enqueuing Set Vertical Swing On");
-                        ESP_LOGD("aircon_climate", "Enqueuing Set Horizontal Swing On");
-                        send_message("Set Vertical Swing On", vert_msg);
-                        send_message("Set Horizontal Swing On", hor_msg);
-                    }
-                    else if (sm == climate::CLIMATE_SWING_VERTICAL)
-                    {
-                        std::vector<uint8_t> vert_msg(vert_swing, vert_swing + sizeof(vert_swing));
-                        std::vector<uint8_t> hor_msg(hor_dir, hor_dir + sizeof(hor_dir));
-                        ESP_LOGD("aircon_climate", "Enqueuing Set Vertical Swing On");
-                        ESP_LOGD("aircon_climate", "Enqueuing Set Horizontal Swing Off");
-                        send_message("Set Vertical Swing On", vert_msg);
-                        send_message("Set Horizontal Swing Off", hor_msg);
-                    }
-                    else if (sm == climate::CLIMATE_SWING_HORIZONTAL)
-                    {
-                        std::vector<uint8_t> vert_msg(vert_dir, vert_dir + sizeof(vert_dir));
-                        std::vector<uint8_t> hor_msg(hor_swing, hor_swing + sizeof(hor_swing));
-                        ESP_LOGD("aircon_climate", "Enqueuing Set Vertical Swing Off");
-                        ESP_LOGD("aircon_climate", "Enqueuing Set Horizontal Swing On");
-                        send_message("Set Vertical Swing Off", vert_msg);
-                        send_message("Set Horizontal Swing On", hor_msg);
-                    }
-
-                    swing_mode = sm;
-                    this->publish_state();
-                }
-
-                if (call.get_preset().has_value())
-                {
-                    ClimatePreset pre = *call.get_preset();
-                    switch (pre)
-                    {
-                    case climate::CLIMATE_PRESET_NONE:
-                    {
-                        std::vector<uint8_t> turbo_off_msg(turbo_off, turbo_off + sizeof(turbo_off));
-                        std::vector<uint8_t> eco_off_msg(energysave_off, energysave_off + sizeof(energysave_off));
-                        ESP_LOGD("aircon_climate", "Enqueuing Disable Turbo");
-                        ESP_LOGD("aircon_climate", "Enqueuing Disable Energy Save");
-                        send_message("Disable Turbo", turbo_off_msg);
-                        send_message("Disable Energy Save", eco_off_msg);
-                        break;
-                    }
-                    case climate::CLIMATE_PRESET_BOOST:
-                    {
-                        std::vector<uint8_t> msg(turbo_on, turbo_on + sizeof(turbo_on));
-                        ESP_LOGD("aircon_climate", "Enqueuing Enable Turbo");
-                        send_message("Enable Turbo", msg);
-                        break;
-                    }
-                    case climate::CLIMATE_PRESET_ECO:
-                    {
-                        std::vector<uint8_t> msg(energysave_on, energysave_on + sizeof(energysave_on));
-                        ESP_LOGD("aircon_climate", "Enqueuing Enable Energy Save");
-                        send_message("Enable Energy Save", msg);
-                        break;
-                    }
-                    default:
-                        break;
-                    }
-
-                    preset = pre;
-                    this->publish_state();
-                }
-            }
-
-            ClimateTraits traits() override
-            {
-                // The capabilities of the climate device
-                auto traits = climate::ClimateTraits();
-                // traits.set_supports_current_temperature(true);
-                traits.add_feature_flags(climate::CLIMATE_SUPPORTS_CURRENT_TEMPERATURE);
-                traits.set_visual_min_temperature(16);
-                traits.set_visual_max_temperature(32);
-                traits.set_visual_temperature_step(1);
-                traits.set_supported_modes({
-                    climate::CLIMATE_MODE_OFF,
-                    climate::CLIMATE_MODE_COOL,
-                    climate::CLIMATE_MODE_HEAT,
-                    climate::CLIMATE_MODE_FAN_ONLY,
-                    climate::CLIMATE_MODE_DRY,
-                });
-                traits.set_supported_swing_modes({climate::CLIMATE_SWING_OFF,
-                                                  climate::CLIMATE_SWING_BOTH,
-                                                  climate::CLIMATE_SWING_VERTICAL,
-                                                  climate::CLIMATE_SWING_HORIZONTAL});
-                traits.set_supported_fan_modes({
-                    climate::CLIMATE_FAN_AUTO,
-                    climate::CLIMATE_FAN_LOW,
-                    climate::CLIMATE_FAN_MEDIUM,
-                    climate::CLIMATE_FAN_HIGH,
-                    climate::CLIMATE_FAN_QUIET,
-                });
-                traits.set_supported_presets({climate::CLIMATE_PRESET_NONE,
-                                              climate::CLIMATE_PRESET_BOOST,
-                                              climate::CLIMATE_PRESET_ECO});
-                // traits.set_supports_action(true);
-                traits.add_feature_flags(climate::CLIMATE_SUPPORTS_ACTION);
-                return traits;
-            }
-
-            sensor::Sensor *compressor_frequency{nullptr};
-            sensor::Sensor *compressor_frequency_setting{nullptr};
-            sensor::Sensor *compressor_frequency_send{nullptr};
-            sensor::Sensor *outdoor_temperature{nullptr};
-            sensor::Sensor *outdoor_condenser_temperature{nullptr};
-            sensor::Sensor *compressor_exhaust_temperature{nullptr};
-            sensor::Sensor *target_exhaust_temperature{nullptr};
-            sensor::Sensor *indoor_pipe_temperature{nullptr};
-            sensor::Sensor *indoor_humidity_setting{nullptr};
-            sensor::Sensor *indoor_humidity_status{nullptr};
-
-            GPIOPin *re_pin{nullptr};
-            GPIOPin *de_pin{nullptr};
-
-        private:
-            struct Message {
-                std::string description;
-                std::vector<uint8_t> payload;
-            };
-            enum SendState { IDLE, WAITING_ACK };
-            SendState send_state = IDLE;
-            uint32_t send_timestamp = 0;
-            uint32_t last_send_time = 0;
-            uint32_t last_read_time = 0;
-            uint32_t idle_until = 0;
-            std::string current_desc;
-            std::queue<Message> message_queue;
-            char desc_buffer[64];
-            std::string temperature_unit = "F";
-            const uint8_t* temp_f_messages[26] = {
-                temp_61_F, temp_62_F, temp_63_F, temp_64_F, temp_65_F, temp_66_F, temp_67_F, temp_68_F, temp_69_F, temp_70_F,
-                temp_71_F, temp_72_F, temp_73_F, temp_74_F, temp_75_F, temp_76_F, temp_77_F, temp_78_F, temp_79_F, temp_80_F,
-                temp_81_F, temp_82_F, temp_83_F, temp_84_F, temp_85_F, temp_86_F
-            };
-            const uint8_t* temp_c_messages[17] = {
-                temp_16_C, temp_17_C, temp_18_C, temp_19_C, temp_20_C, temp_21_C, temp_22_C, temp_23_C, temp_24_C, temp_25_C,
-                temp_26_C, temp_27_C, temp_28_C, temp_29_C, temp_30_C, temp_31_C, temp_32_C
-            };
-        
-            float heat_tgt_temp = 16.1111f;
-            float cool_tgt_temp = 26.6667f;
-            static const int UART_BUF_SIZE = 128;
-            uint8_t uart_buf[UART_BUF_SIZE];
-
-            int get_response(const uint8_t input, uint8_t *out)
-            {
-                static std::vector<uint8_t> buf;
-                static bool in_frame = false;
-                static bool esc = false;   // previous byte was an F4 not yet classified
-            
-                static const uint8_t HDR[16] = {0xF4,0xF5,0x01,0x40,0x00,0x01,0x00,0xFE,
-                                                0x01,0x01,0x01,0x01,0x00,0x00,0x00,0x01};
-                static const size_t SHORT_ACK_SIZE = 20;
-            
-                auto drop = [&](const char *why) {
-                    ESP_LOGE("aircon_climate", "%s; dropped frame: %s", why, format_hex_pretty(buf).c_str());
-                    in_frame = false;
-                    buf.clear();
-                };
-
-                static uint32_t last_byte_ms = 0;
-                const uint32_t now = millis();
-                if ((in_frame || esc) && (now - last_byte_ms) > 250) {
-                    ESP_LOGW("aircon_climate", "RX stalled mid-frame, discarding %zu partial bytes", buf.size());
-                    in_frame = false; esc = false; buf.clear();
-                }
-                last_byte_ms = now;
-                
-                if (esc) {
-                    esc = false;
-                    if (input == 0xF5) {                         // SOF: always (re)start here
-                        if (in_frame)
-                            ESP_LOGW("aircon_climate", "SOF mid-frame, discarding %zu partial bytes", buf.size());
-                        buf.assign({0xF4, 0xF5});
-                        in_frame = true;
-                        if (send_state == WAITING_ACK) send_state = IDLE;
-                        return 0;
-                    }
-                    if (input == 0xF4) {                         // stuffed literal F4
-                        if (in_frame) buf.push_back(0xF4);
-                        return 0;
-                    }
-                    if (input == 0xFB) {                         // EOF
-                        if (!in_frame) return 0;
-                        buf.push_back(0xF4);
-                        buf.push_back(0xFB);
-                        const size_t n = buf.size();
-            
-                        if (n < SHORT_ACK_SIZE) { drop("Runt frame"); return 0; }
-                        for (size_t i = 0; i < 16; i++) {
-                            bool ok = (i == 4)  ? (buf[i] == 0x49 || buf[i] == 0x97 || buf[i] == 0x0B)
-                                    : (i == 13) ? (buf[i] == 0x65 || buf[i] == 0x66)
-                                                : (buf[i] == HDR[i]);
-                            if (!ok) { drop("Header mismatch"); return 0; }
-                        }
-                        const size_t want = (buf[4] == 0x0B) ? SHORT_ACK_SIZE : sizeof(Device_Status);
-                        if (n != want) { drop("Length mismatch"); return 0; }
-            
-                        uint16_t sum = 0;
-                        for (size_t i = 2; i < n - 4; i++) sum += buf[i];
-                        const uint16_t rx = (buf[n - 4] << 8) | buf[n - 3];
-                        if (sum != rx) {
-                            ESP_LOGE("aircon_climate", "CRC check failed. Computed: %d Received: %d", sum, rx);
-                            drop("CRC");
-                            return 0;
-                        }
-                        memcpy(out, buf.data(), n);
-                        in_frame = false;
-                        buf.clear();
-                        return n;
-                    }
-                    // Lone F4 followed by ordinary data: keep the old lenient behaviour (treat as data)
-                    if (in_frame) buf.push_back(0xF4);
-                } else if (input == 0xF4) {
-                    esc = true;
-                    return 0;
-                }
-            
-                if (in_frame) {
-                    if (buf.size() >= UART_BUF_SIZE - 2) { drop("RX frame overflow"); return 0; }
-                    buf.push_back(input);
-                }
-                return 0;
-            }
-            // Non-blocking message sending with queue and timeout
-            void send_message(const std::string& desc, const std::vector<uint8_t>& msg)
-            {
-                if (msg.empty()) return;
-
-                message_queue.push({desc, msg});
-            }
-
-            // Get status from the AC
-            void request_update()
-            {
-                std::vector<uint8_t> req(request_status, request_status + sizeof(request_status));
-                ESP_LOGD("aircon_climate", "Requesting update.");
-                send_message("Status Request", req);
-            }
-
-            // Update sensors when the value has actually changed.
-            void set_sensor(Sensor *sensor, float value)
-            {
-                if (sensor != nullptr && (!sensor->has_state() || sensor->get_raw_state() != value))
-                    sensor->publish_state(value);
-            }
-
-            // Set the temperature
-            void set_temp(float temp)
-            {
-                if (temperature_unit == "C")
-                {
-                    uint8_t temp_c = roundf(temp);
-                    if (temp_c >= 16 && temp_c <= 32)
-                    {
-                        int index = temp_c - 16;
-                        // Each temp_XX_C array has its own length (temp_16_C is 51 bytes due to
-                        // byte-stuffing on its checksum; all others are 50 bytes). Using a fixed
-                        // sizeof(temp_16_C) for every temperature read past the end of every other
-                        // array, appending a garbage byte and corrupting the frame sent to the AC.
-                        size_t msg_len = (temp_c == 16) ? sizeof(temp_16_C) : 50;
-                        std::vector<uint8_t> msg(temp_c_messages[index], temp_c_messages[index] + msg_len);
-                        snprintf(desc_buffer, sizeof(desc_buffer), "Set Temperature to %d°C", temp_c);
-                        ESP_LOGD("aircon_climate", "Enqueuing %s", desc_buffer);
-                        send_message(desc_buffer, msg);
-                    }
-                }
-                else
-                {
-                    uint8_t temp_f = roundf(temp * 1.8f + 32);
-                    if (temp_f >= 61 && temp_f <= 86)
-                    {
-                        int index = temp_f - 61;
-                        // See note in the Celsius branch above: don't assume every template is the
-                        // same length as temp_61_F, in case a future checksum triggers byte-stuffing.
-                        std::vector<uint8_t> msg(temp_f_messages[index], temp_f_messages[index] + 50);
-                        snprintf(desc_buffer, sizeof(desc_buffer), "Set Temperature to %d°F", temp_f);
-                        ESP_LOGD("aircon_climate", "Enqueuing %s", desc_buffer);
-                        send_message(desc_buffer, msg);
-                    }
-                }
-            }
-        };
+  void setup() override {
+    // Idle state is receive: driver off (DE low), receiver on (/RE low).
+    if (this->re_pin_ != nullptr) {
+      this->re_pin_->setup();
+      this->re_pin_->digital_write(false);
     }
-}
+    if (this->de_pin_ != nullptr) {
+      this->de_pin_->setup();
+      this->de_pin_->digital_write(false);
+    }
+    uint8_t junk;
+    while (this->available())
+      this->read_byte(&junk);
+
+    // Make sure the indoor unit uses the same unit we encode setpoints in.
+    // A setpoint byte is interpreted in the unit's current unit, so a mismatch
+    // would turn 72 (F) into 72 (C).
+    proto::Command unit;
+    unit.set(proto::FIELD_UNIT_F, this->fahrenheit_ ? 1 : 0);
+    unit.set(proto::FIELD_U23_2, 0);
+    this->enqueue_set_(unit);
+    this->enqueue_query_();
+  }
+
+  void loop() override {
+    bool got_bytes = false;
+    size_t budget = RX_BYTES_PER_LOOP;
+    uint8_t byte;
+    while (budget-- > 0 && this->available() && this->read_byte(&byte)) {
+      got_bytes = true;
+      switch (this->parser_.feed(byte)) {
+        case proto::FrameParser::FRAME:
+          this->handle_frame_(this->parser_.data(), this->parser_.size());
+          break;
+        case proto::FrameParser::DROPPED:
+          this->rx_errors_++;
+          ESP_LOGW(TAG, "%s; dropped %u-byte frame (%u RX errors so far)", this->parser_.error(),
+                   (unsigned) this->parser_.dropped_size(), (unsigned) this->rx_errors_);
+          break;
+        default:
+          break;
+      }
+    }
+    const uint32_t now = millis();
+    if (got_bytes) {
+      this->last_rx_ms_ = now;
+    } else if (this->parser_.busy() && now - this->last_rx_ms_ > RX_STALL_MS) {
+      size_t n = this->parser_.reset();
+      this->rx_errors_++;
+      ESP_LOGW(TAG, "RX stalled mid-frame; discarded %u bytes", (unsigned) n);
+    }
+    this->service_queue_(now);
+  }
+
+  void update() override { this->enqueue_query_(); }
+
+  void control(const climate::ClimateCall &call) override {
+    // Each group is one logical change. With combine_commands (default) they are
+    // merged into a single frame; otherwise each goes out as its own frame.
+    std::vector<proto::Command> groups;
+
+    const auto &req_mode = call.get_mode();
+    const auto &req_temp = call.get_target_temperature();
+    const auto &req_fan = call.get_fan_mode();
+    const auto &req_swing = call.get_swing_mode();
+    const auto &req_preset = call.get_preset();
+
+    this->remember_mode_temp_();
+
+    if (req_mode.has_value() && *req_mode == climate::CLIMATE_MODE_OFF) {
+      // Power off goes out exactly as the original dongle sent it, on its own.
+      proto::Command off;
+      off.set(proto::FIELD_POWER, 0);
+      off.set(proto::FIELD_U23_2, 0);
+      for (auto f : {proto::FIELD_SLEEP, proto::FIELD_U24_0, proto::FIELD_U29_0, proto::FIELD_U32_0,
+                     proto::FIELD_U33_0, proto::FIELD_TURBO, proto::FIELD_ECO, proto::FIELD_U33_6,
+                     proto::FIELD_U35_0})
+        off.set(f, 0);
+      this->enqueue_set_(off, /*allow_merge=*/false);
+      this->mode = climate::CLIMATE_MODE_OFF;
+      this->action = climate::CLIMATE_ACTION_OFF;
+      if (req_temp.has_value())
+        this->target_temperature = *req_temp;
+      this->publish_state();
+      return;
+    }
+
+    if (req_mode.has_value()) {
+      const climate::ClimateMode md = *req_mode;
+      uint8_t unit_mode;
+      if (!climate_mode_to_unit_(md, &unit_mode)) {
+        ESP_LOGW(TAG, "Unsupported mode %s", LOG_STR_ARG(climate::climate_mode_to_string(md)));
+      } else {
+        if (this->mode == climate::CLIMATE_MODE_OFF) {
+          proto::Command on;
+          on.set(proto::FIELD_POWER, 1);
+          on.set(proto::FIELD_U23_2, 0);
+          groups.push_back(on);
+        }
+        // The indoor unit keeps its own setpoint per mode, so always send the
+        // setpoint along with the mode or it jumps to whatever it last had.
+        float temp = req_temp.has_value() ? *req_temp : this->remembered_temp_for_(md);
+        proto::Command c;
+        c.set(proto::FIELD_MODE, unit_mode);
+        c.set(proto::FIELD_U31_4, 0);  // the original dongle always sent these
+        c.set(proto::FIELD_U32_0, 0);  // two with a mode change
+        c.set(proto::FIELD_U23_2, 0);
+        this->set_temp_field_(c, temp);
+        groups.push_back(c);
+        this->mode = md;
+        this->target_temperature = temp;
+      }
+    } else if (req_temp.has_value()) {
+      proto::Command c;
+      c.set(proto::FIELD_U23_2, 0);
+      this->set_temp_field_(c, *req_temp);
+      groups.push_back(c);
+      this->target_temperature = *req_temp;
+    }
+
+    bool preset_changes_turbo = req_preset.has_value();
+    if (req_fan.has_value()) {
+      uint8_t speed;
+      if (!climate_fan_to_unit_(*req_fan, &speed)) {
+        ESP_LOGW(TAG, "Unsupported fan mode");
+      } else {
+        proto::Command c;
+        c.set(proto::FIELD_FAN, speed);
+        c.set(proto::FIELD_QUIET, speed == proto::FAN_QUIET ? 1 : 0);
+        c.set(proto::FIELD_U23_2, 0);
+        // Picking a fan speed cancels turbo, as the original dongle did,
+        // unless this same call also sets a preset.
+        if (!preset_changes_turbo) {
+          c.set(proto::FIELD_TURBO, 0);
+          if (this->preset == climate::CLIMATE_PRESET_BOOST)
+            this->preset = climate::CLIMATE_PRESET_NONE;
+        }
+        groups.push_back(c);
+        this->fan_mode = *req_fan;
+      }
+    }
+
+    if (req_swing.has_value()) {
+      const climate::ClimateSwingMode sm = *req_swing;
+      const bool v = sm == climate::CLIMATE_SWING_VERTICAL || sm == climate::CLIMATE_SWING_BOTH;
+      const bool h = sm == climate::CLIMATE_SWING_HORIZONTAL || sm == climate::CLIMATE_SWING_BOTH;
+      proto::Command c;
+      c.set(proto::FIELD_V_SWING, v ? 1 : 0);
+      c.set(proto::FIELD_U31_0, 0);
+      c.set(proto::FIELD_H_SWING, h ? 1 : 0);
+      c.set(proto::FIELD_U37_2, 0);
+      c.set(proto::FIELD_U37_4, 0);
+      c.set(proto::FIELD_U23_2, 0);
+      groups.push_back(c);
+      this->swing_mode = sm;
+    }
+
+    if (req_preset.has_value()) {
+      const climate::ClimatePreset p = *req_preset;
+      proto::Command c;
+      c.set(proto::FIELD_TURBO, p == climate::CLIMATE_PRESET_BOOST ? 1 : 0);
+      c.set(proto::FIELD_ECO, p == climate::CLIMATE_PRESET_ECO ? 1 : 0);
+      c.set(proto::FIELD_SLEEP, p == climate::CLIMATE_PRESET_SLEEP ? 1 : 0);
+      c.set(proto::FIELD_U33_6, 0);
+      c.set(proto::FIELD_U23_2, 0);
+      groups.push_back(c);
+      this->preset = p;
+    }
+
+    if (this->combine_commands_) {
+      proto::Command all;
+      for (auto &g : groups)
+        all.merge(g);
+      if (!all.empty())
+        this->enqueue_set_(all);
+    } else {
+      for (auto &g : groups)
+        this->enqueue_set_(g, /*allow_merge=*/false);
+    }
+
+    this->publish_state();
+  }
+
+  climate::ClimateTraits traits() override {
+    auto traits = climate::ClimateTraits();
+    traits.add_feature_flags(climate::CLIMATE_SUPPORTS_CURRENT_TEMPERATURE);
+    traits.add_feature_flags(climate::CLIMATE_SUPPORTS_ACTION);
+    traits.set_visual_min_temperature(16);
+    traits.set_visual_max_temperature(32);
+    traits.set_visual_temperature_step(1);
+    traits.set_supported_modes({
+        climate::CLIMATE_MODE_OFF,
+        climate::CLIMATE_MODE_COOL,
+        climate::CLIMATE_MODE_HEAT,
+        climate::CLIMATE_MODE_FAN_ONLY,
+        climate::CLIMATE_MODE_DRY,
+    });
+    traits.set_supported_swing_modes({
+        climate::CLIMATE_SWING_OFF,
+        climate::CLIMATE_SWING_BOTH,
+        climate::CLIMATE_SWING_VERTICAL,
+        climate::CLIMATE_SWING_HORIZONTAL,
+    });
+    traits.set_supported_fan_modes({
+        climate::CLIMATE_FAN_AUTO,
+        climate::CLIMATE_FAN_LOW,
+        climate::CLIMATE_FAN_MEDIUM,
+        climate::CLIMATE_FAN_HIGH,
+        climate::CLIMATE_FAN_QUIET,
+    });
+    traits.set_supported_presets({
+        climate::CLIMATE_PRESET_NONE,
+        climate::CLIMATE_PRESET_BOOST,
+        climate::CLIMATE_PRESET_ECO,
+        climate::CLIMATE_PRESET_SLEEP,
+    });
+    return traits;
+  }
+
+ protected:
+  struct Pending {
+    bool query;
+    proto::Command cmd;  // unused for queries
+    uint8_t attempts;
+  };
+
+  // ---------------- Send queue ----------------
+
+  bool set_pending_() const {
+    for (auto &p : this->queue_)
+      if (!p.query)
+        return true;
+    return false;
+  }
+
+  // Index of the first entry that hasn't been transmitted yet.
+  size_t first_unsent_() const { return this->awaiting_ ? 1 : 0; }
+
+  void enqueue_query_() {
+    for (size_t i = this->first_unsent_(); i < this->queue_.size(); i++)
+      if (this->queue_[i].query)
+        return;  // one queued status request is enough
+    if (this->queue_.size() >= MAX_QUEUE) {
+      ESP_LOGW(TAG, "Send queue full; skipping status request");
+      return;
+    }
+    this->queue_.push_back({true, proto::Command(), 0});
+  }
+
+  void enqueue_set_(const proto::Command &cmd, bool allow_merge = true) {
+    if (cmd.empty())
+      return;
+    const size_t start = this->first_unsent_();
+    // Set commands go ahead of any queued status request, so a status reply
+    // can't report the old state right after the user changed something.
+    size_t pos = this->queue_.size();
+    for (size_t i = start; i < this->queue_.size(); i++) {
+      if (this->queue_[i].query) {
+        pos = i;
+        break;
+      }
+    }
+    // Coalesce with the previous unsent set command (for example while a
+    // slider is being dragged). Power changes are never merged.
+    if (allow_merge && this->combine_commands_ && pos > start) {
+      Pending &prev = this->queue_[pos - 1];
+      if (!prev.query && !prev.cmd.has(proto::FIELD_POWER) && !cmd.has(proto::FIELD_POWER)) {
+        prev.cmd.merge(cmd);
+        ESP_LOGD(TAG, "Merged into queued command: %s", describe_(prev.cmd).c_str());
+        return;
+      }
+    }
+    if (this->queue_.size() >= MAX_QUEUE) {
+      // Make room by dropping a queued status request if there is one.
+      bool made_room = false;
+      for (size_t i = start; i < this->queue_.size(); i++) {
+        if (this->queue_[i].query) {
+          this->queue_.erase(this->queue_.begin() + i);
+          if (i < pos)
+            pos--;
+          made_room = true;
+          break;
+        }
+      }
+      if (!made_room) {
+        ESP_LOGE(TAG, "Send queue full; dropping command: %s", describe_(cmd).c_str());
+        return;
+      }
+    }
+    ESP_LOGD(TAG, "Queued command: %s", describe_(cmd).c_str());
+    this->queue_.insert(this->queue_.begin() + pos, Pending{false, cmd, 0});
+  }
+
+  void service_queue_(uint32_t now) {
+    if (this->awaiting_) {
+      if (now - this->sent_ms_ < RESPONSE_TIMEOUT_MS)
+        return;
+      Pending &p = this->queue_.front();
+      this->awaiting_ = false;
+      if (p.query) {
+        ESP_LOGW(TAG, "No response to status request");
+        this->queue_.pop_front();
+      } else if (p.attempts >= MAX_SET_ATTEMPTS) {
+        ESP_LOGE(TAG, "No response after %u attempts; giving up on: %s", (unsigned) p.attempts,
+                 describe_(p.cmd).c_str());
+        this->queue_.pop_front();
+        // Our optimistic state may now be wrong; get the real state.
+        this->enqueue_query_();
+      } else {
+        ESP_LOGW(TAG, "No response (attempt %u of %u); will retry: %s", (unsigned) p.attempts,
+                 (unsigned) MAX_SET_ATTEMPTS, describe_(p.cmd).c_str());
+      }
+      return;
+    }
+    if (this->queue_.empty())
+      return;
+    if (now - this->last_tx_ms_ < MIN_SEND_INTERVAL_MS)
+      return;
+    if (now - this->last_rx_ms_ < BUS_QUIET_MS || this->parser_.busy() || this->available())
+      return;
+
+    Pending &p = this->queue_.front();
+    p.attempts++;
+    if (p.query) {
+      ESP_LOGV(TAG, "Sending status request");
+      this->transmit_(proto::build_query());
+    } else {
+      ESP_LOGD(TAG, "Sending: %s", describe_(p.cmd).c_str());
+      this->transmit_(p.cmd.frame());
+    }
+    this->awaiting_ = true;
+    this->sent_ms_ = millis();
+    this->last_tx_ms_ = this->sent_ms_;
+  }
+
+  void transmit_(const std::vector<uint8_t> &frame) {
+    ESP_LOGV(TAG, "TX %s", hex_(frame.data(), frame.size()).c_str());
+    if (this->de_pin_ != nullptr)
+      this->de_pin_->digital_write(true);
+    if (this->re_pin_ != nullptr)
+      this->re_pin_->digital_write(true);
+    this->write_array(frame.data(), frame.size());
+    this->flush();  // blocks until the last byte is on the wire
+    if (this->de_pin_ != nullptr)
+      this->de_pin_->digital_write(false);
+    if (this->re_pin_ != nullptr)
+      this->re_pin_->digital_write(false);
+  }
+
+  // ---------------- Receive ----------------
+
+  void handle_frame_(const uint8_t *data, size_t len) {
+    ESP_LOGV(TAG, "RX %u bytes, LEN 0x%02X", (unsigned) len, data[4]);
+    bool response_to_set = false;
+    if (this->awaiting_) {
+      // The unit only talks when spoken to, so any valid frame answers the
+      // request in flight.
+      response_to_set = !this->queue_.front().query;
+      this->queue_.pop_front();
+      this->awaiting_ = false;
+      if (response_to_set)
+        this->enqueue_query_();  // confirm the change promptly
+    }
+    if (data[13] == proto::CMD_QUERY && len >= sizeof(Device_Status)) {
+      // A reply to a set command, or one received while set commands are still
+      // queued, may describe the state from before the change, so it only
+      // updates the sensors, not the climate entity.
+      this->handle_status_(data, !response_to_set && !this->set_pending_());
+    }
+  }
+
+  void handle_status_(const uint8_t *data, bool apply_climate_state) {
+    // Long (0x97) status frames share the first 82 bytes with the normal one.
+    memcpy(&this->status_, data, sizeof(Device_Status));
+    const Device_Status &s = this->status_;
+
+    ESP_LOGV(TAG,
+             "status: wind=%u sleep=%u run=%u mode=%u set=%u room=%u pipe=%u hum=%d/%d "
+             "unitF=%u efficient=%u low_power=%u mute=%u display=%u lr=%u ud=%u",
+             s.wind_status, s.sleep_status, s.run_status, s.mode_status, s.indoor_temperature_setting,
+             s.indoor_temperature_status, s.indoor_pipe_temperature, s.indoor_humidity_setting,
+             s.indoor_humidity_status, s.temperature_Fahrenheit, s.efficient, s.low_power, s.mute,
+             s.display_led, s.left_right, s.up_down);
+    ESP_LOGV(TAG, "compressor: freq=%u set=%u send=%u out=%d cond=%d exh=%d exh_tgt=%d", s.compressor_frequency,
+             s.compressor_frequency_setting, s.compressor_frequency_send, s.outdoor_temperature,
+             s.outdoor_condenser_temperature, s.compressor_exhaust_temperature, s.target_exhaust_temperature);
+
+    set_sensor_(this->compressor_frequency_, s.compressor_frequency);
+    set_sensor_(this->compressor_frequency_setting_, s.compressor_frequency_setting);
+    set_sensor_(this->compressor_frequency_send_, s.compressor_frequency_send);
+    set_sensor_(this->outdoor_temperature_, s.outdoor_temperature);
+    set_sensor_(this->outdoor_condenser_temperature_, s.outdoor_condenser_temperature);
+    set_sensor_(this->compressor_exhaust_temperature_, s.compressor_exhaust_temperature);
+    set_sensor_(this->target_exhaust_temperature_, s.target_exhaust_temperature);
+    set_sensor_(this->indoor_pipe_temperature_, s.indoor_pipe_temperature);
+    set_sensor_(this->indoor_humidity_setting_, s.indoor_humidity_setting);
+    set_sensor_(this->indoor_humidity_status_, s.indoor_humidity_status);
+
+    if (!apply_climate_state) {
+      ESP_LOGV(TAG, "Status not applied to climate state (command pending)");
+      return;
+    }
+
+    const auto old_mode = this->mode;
+    const auto old_action = this->action;
+    const auto old_fan = this->fan_mode;
+    const auto old_swing = this->swing_mode;
+    const float old_target = this->target_temperature;
+    const float old_current = this->current_temperature;
+
+    // The unit reports temperatures in the unit it's set to, which setup()
+    // forces to match temperature_unit.
+    float tgt = this->from_unit_temp_(s.indoor_temperature_setting);
+    float cur = this->from_unit_temp_(s.indoor_temperature_status);
+    if (tgt > 7 && tgt < 33)
+      this->target_temperature = tgt;
+    if (cur > 1 && cur < 49)
+      this->current_temperature = cur;
+
+    const bool comp_running = s.compressor_frequency > 0;
+    if (s.run_status == 0) {
+      this->mode = climate::CLIMATE_MODE_OFF;
+      this->action = climate::CLIMATE_ACTION_OFF;
+    } else {
+      switch (s.mode_status) {
+        case proto::MODE_FAN:
+          this->mode = climate::CLIMATE_MODE_FAN_ONLY;
+          this->action = climate::CLIMATE_ACTION_FAN;
+          break;
+        case proto::MODE_HEAT:
+          this->mode = climate::CLIMATE_MODE_HEAT;
+          this->action = comp_running ? climate::CLIMATE_ACTION_HEATING : climate::CLIMATE_ACTION_IDLE;
+          break;
+        case proto::MODE_COOL:
+          this->mode = climate::CLIMATE_MODE_COOL;
+          this->action = comp_running ? climate::CLIMATE_ACTION_COOLING : climate::CLIMATE_ACTION_IDLE;
+          break;
+        case proto::MODE_DRY:
+          this->mode = climate::CLIMATE_MODE_DRY;
+          this->action = comp_running ? climate::CLIMATE_ACTION_DRYING : climate::CLIMATE_ACTION_IDLE;
+          break;
+        default:
+          ESP_LOGW(TAG, "Unknown mode_status %u; leaving mode unchanged", s.mode_status);
+          break;
+      }
+    }
+
+    switch (s.wind_status) {
+      case 0:
+        this->fan_mode = climate::CLIMATE_FAN_AUTO;
+        break;
+      case 2:
+        this->fan_mode = climate::CLIMATE_FAN_QUIET;
+        break;
+      case 10:
+        this->fan_mode = climate::CLIMATE_FAN_LOW;
+        break;
+      case 14:
+        this->fan_mode = climate::CLIMATE_FAN_MEDIUM;
+        break;
+      case 18:
+        this->fan_mode = climate::CLIMATE_FAN_HIGH;
+        break;
+      default:
+        ESP_LOGV(TAG, "Unrecognised wind_status %u; leaving fan mode unchanged", s.wind_status);
+        break;
+    }
+
+    if (s.left_right && s.up_down)
+      this->swing_mode = climate::CLIMATE_SWING_BOTH;
+    else if (s.left_right)
+      this->swing_mode = climate::CLIMATE_SWING_HORIZONTAL;
+    else if (s.up_down)
+      this->swing_mode = climate::CLIMATE_SWING_VERTICAL;
+    else
+      this->swing_mode = climate::CLIMATE_SWING_OFF;
+
+    this->remember_mode_temp_();
+
+    const bool same_current = (std::isnan(old_current) && std::isnan(this->current_temperature)) ||
+                              old_current == this->current_temperature;
+    if (!this->published_once_ || old_mode != this->mode || old_action != this->action ||
+        old_fan != this->fan_mode || old_swing != this->swing_mode || old_target != this->target_temperature ||
+        !same_current) {
+      this->published_once_ = true;
+      this->publish_state();
+    }
+  }
+
+  // ---------------- Helpers ----------------
+
+  static bool climate_mode_to_unit_(climate::ClimateMode m, uint8_t *out) {
+    switch (m) {
+      case climate::CLIMATE_MODE_COOL:
+        *out = proto::MODE_COOL;
+        return true;
+      case climate::CLIMATE_MODE_HEAT:
+        *out = proto::MODE_HEAT;
+        return true;
+      case climate::CLIMATE_MODE_FAN_ONLY:
+        *out = proto::MODE_FAN;
+        return true;
+      case climate::CLIMATE_MODE_DRY:
+        *out = proto::MODE_DRY;
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  static bool climate_fan_to_unit_(climate::ClimateFanMode f, uint8_t *out) {
+    switch (f) {
+      case climate::CLIMATE_FAN_AUTO:
+        *out = proto::FAN_AUTO;
+        return true;
+      case climate::CLIMATE_FAN_QUIET:
+        *out = proto::FAN_QUIET;
+        return true;
+      case climate::CLIMATE_FAN_LOW:
+        *out = proto::FAN_LOW;
+        return true;
+      case climate::CLIMATE_FAN_MEDIUM:
+        *out = proto::FAN_MEDIUM;
+        return true;
+      case climate::CLIMATE_FAN_HIGH:
+        *out = proto::FAN_HIGH;
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  // Setpoint byte for a Celsius target, in the unit's configured unit.
+  void set_temp_field_(proto::Command &c, float temp_c) const {
+    int v;
+    if (this->fahrenheit_) {
+      v = (int) roundf(temp_c * 1.8f + 32.0f);
+      v = v < 61 ? 61 : (v > 90 ? 90 : v);
+    } else {
+      v = (int) roundf(temp_c);
+      v = v < 16 ? 16 : (v > 32 ? 32 : v);
+    }
+    c.set(proto::FIELD_TEMP, (uint8_t) v);
+  }
+
+  float from_unit_temp_(uint8_t v) const { return this->fahrenheit_ ? (v - 32) / 1.8f : (float) v; }
+
+  // The indoor unit keeps a setpoint per mode; remember ours so switching back
+  // to a mode restores what the user had.
+  void remember_mode_temp_() {
+    if (std::isnan(this->target_temperature))
+      return;
+    if (this->mode == climate::CLIMATE_MODE_COOL)
+      this->cool_target_ = this->target_temperature;
+    else if (this->mode == climate::CLIMATE_MODE_HEAT)
+      this->heat_target_ = this->target_temperature;
+  }
+
+  float remembered_temp_for_(climate::ClimateMode m) const {
+    if (m == climate::CLIMATE_MODE_COOL && !std::isnan(this->cool_target_))
+      return this->cool_target_;
+    if (m == climate::CLIMATE_MODE_HEAT && !std::isnan(this->heat_target_))
+      return this->heat_target_;
+    return this->target_temperature;
+  }
+
+  static void set_sensor_(sensor::Sensor *s, float value) {
+    if (s != nullptr && (!s->has_state() || s->get_raw_state() != value))
+      s->publish_state(value);
+  }
+
+  // Local hex dump; ESPHome's format_hex_pretty() signature has changed across
+  // releases, so don't depend on it.
+  static std::string hex_(const uint8_t *data, size_t len) {
+    static const char DIGITS[] = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(len * 3);
+    for (size_t i = 0; i < len; i++) {
+      out += DIGITS[data[i] >> 4];
+      out += DIGITS[data[i] & 0x0F];
+      out += ' ';
+    }
+    if (!out.empty())
+      out.pop_back();
+    return out;
+  }
+
+  static std::string describe_(const proto::Command &c) {
+    static const char *const NAMES[proto::FIELD_COUNT] = {
+        "fan", "sleep", "power", "mode", "temp", "unit_f", nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+        "h_swing", "v_swing", nullptr, "turbo", "eco", nullptr, nullptr, "quiet", "display", nullptr, nullptr};
+    std::string out;
+    char buf[16];
+    for (uint8_t f = 0; f < proto::FIELD_COUNT; f++) {
+      if (NAMES[f] == nullptr || !c.has(static_cast<proto::Field>(f)))
+        continue;
+      snprintf(buf, sizeof(buf), "%s=%u ", NAMES[f], c.get(static_cast<proto::Field>(f)));
+      out += buf;
+    }
+    if (!out.empty())
+      out.pop_back();
+    return out;
+  }
+
+  // ---------------- State ----------------
+
+  sensor::Sensor *compressor_frequency_{nullptr};
+  sensor::Sensor *compressor_frequency_setting_{nullptr};
+  sensor::Sensor *compressor_frequency_send_{nullptr};
+  sensor::Sensor *outdoor_temperature_{nullptr};
+  sensor::Sensor *outdoor_condenser_temperature_{nullptr};
+  sensor::Sensor *compressor_exhaust_temperature_{nullptr};
+  sensor::Sensor *target_exhaust_temperature_{nullptr};
+  sensor::Sensor *indoor_pipe_temperature_{nullptr};
+  sensor::Sensor *indoor_humidity_setting_{nullptr};
+  sensor::Sensor *indoor_humidity_status_{nullptr};
+  GPIOPin *re_pin_{nullptr};
+  GPIOPin *de_pin_{nullptr};
+
+  bool fahrenheit_{true};
+  bool combine_commands_{true};
+
+  proto::FrameParser parser_;
+  Device_Status status_{};
+  bool published_once_{false};
+  uint32_t rx_errors_{0};
+
+  std::deque<Pending> queue_;
+  bool awaiting_{false};  // queue_.front() has been sent and is waiting for a reply
+  uint32_t sent_ms_{0};
+  uint32_t last_tx_ms_{0};
+  uint32_t last_rx_ms_{0};
+
+  float cool_target_{NAN};
+  float heat_target_{NAN};
+};
+
+}  // namespace airconintl
+}  // namespace esphome

@@ -31,6 +31,7 @@ CONF_HUMIDITY_STATUS = "humidity_status"
 CONF_TEMPERATURE_UNIT = "temperature_unit"
 CONF_RE_PIN = "re_pin"
 CONF_DE_PIN = "de_pin"
+CONF_COMBINE_COMMANDS = "combine_commands"
 
 airconintl_ns = cg.esphome_ns.namespace("airconintl")
 AirconClimate = airconintl_ns.class_("AirconClimate", cg.PollingComponent, climate.Climate, uart.UARTDevice)
@@ -41,6 +42,9 @@ CONFIG_SCHEMA = cv.All(
         {
             cv.GenerateID(): cv.declare_id(AirconClimate),
             cv.Optional(CONF_TEMPERATURE_UNIT, default="F"): cv.one_of("C", "F", upper=True),
+            # Send all changes from one Home Assistant action in a single frame.
+            # Set to false to send each change as its own frame instead.
+            cv.Optional(CONF_COMBINE_COMMANDS, default=True): cv.boolean,
             cv.Optional(CONF_COMPRESSOR_FREQUENCY): sensor.sensor_schema(
                 unit_of_measurement=UNIT_HERTZ,
                 accuracy_decimals=0,
@@ -124,6 +128,7 @@ async def to_code(config):
     await uart.register_uart_device(var, config)
 
     cg.add(var.set_temperature_unit(config[CONF_TEMPERATURE_UNIT]))
+    cg.add(var.set_combine_commands(config[CONF_COMBINE_COMMANDS]))
 
     if CONF_COMPRESSOR_FREQUENCY in config:
         sens = await sensor.new_sensor(config[CONF_COMPRESSOR_FREQUENCY])
