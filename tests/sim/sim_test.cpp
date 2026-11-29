@@ -66,6 +66,7 @@ struct FakeUnit {
   bool mute = false;          // never reply
   int drop_byte_in_next = -1; // drop this byte index from the next reply
   bool long_status = false;   // reply with a 160-byte (LEN 0x97) status frame
+  bool setpoint_in_c = false; // report the setpoint in C even in F mode (the garage unit does)
   std::vector<std::vector<uint8_t>> received;  // unstuffed frames we got
   int set_frames = 0, queries = 0;
 
@@ -135,7 +136,8 @@ struct FakeUnit {
       s.sleep_status = sleep;
       s.run_status = power ? 1 : 0;
       s.mode_status = mode;
-      s.indoor_temperature_setting = temp;
+      s.indoor_temperature_setting =
+          (setpoint_in_c && unit_f) ? (uint8_t) lroundf((temp - 32) / 1.8f) : temp;
       s.indoor_temperature_status = unit_f ? 77 : 25;
       s.left_right = h_swing;
       s.up_down = v_swing;
@@ -554,6 +556,25 @@ static void test_echoing_adapter() {
   CHECK(r.errors_logged() == 0);
 }
 
+static void test_setpoint_reported_in_celsius() {
+  printf("F unit that reports its setpoint in C\n");
+  reset_logs();
+  Rig r;
+  r.unit.setpoint_in_c = true;
+  r.unit.power = 1;
+  r.unit.mode = proto::MODE_HEAT;
+  r.unit.temp = 75;  // reported as 24
+  r.run(6000);
+  CHECK(roundf(r.ac->target_temperature) == 24.0f);
+  CHECK(r.ac->current_temperature == 25.0f);  // room stays in F (77)
+  auto c = r.call();
+  c.set_target_temperature((68 - 32) / 1.8f);
+  c.perform();
+  r.run(8000);
+  CHECK(r.unit.temp == 68);  // command still sent in F
+  CHECK(roundf(r.ac->target_temperature * 1.8f + 32) == 68);
+}
+
 int main(int argc, char **argv) {
   g_verbose = argc > 1;
   test_boot_asserts_unit_and_polls();
@@ -570,6 +591,7 @@ int main(int argc, char **argv) {
   test_long_status_and_celsius();
   test_rx_overflow_from_long_block();
   test_echoing_adapter();
+  test_setpoint_reported_in_celsius();
   printf("%d checks, %d failures\n", checks, failures);
   return failures ? 1 : 0;
 }

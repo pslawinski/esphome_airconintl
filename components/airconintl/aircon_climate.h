@@ -506,11 +506,13 @@ class AirconClimate : public PollingComponent, public climate::Climate, public u
     const float old_target = this->target_temperature;
     const float old_current = this->current_temperature;
 
-    // The unit reports temperatures in the unit it's set to, which setup()
-    // forces to match temperature_unit.
-    float tgt = this->from_unit_temp_(s.indoor_temperature_setting);
+    // Room temperature follows the unit's display unit. The setpoint doesn't
+    // always: some units report it in Celsius even in Fahrenheit mode (24 for
+    // 75F), others in Fahrenheit. The valid ranges don't overlap, so decode it
+    // by range.
+    float tgt = setpoint_to_celsius_(s.indoor_temperature_setting);
     float cur = this->from_unit_temp_(s.indoor_temperature_status);
-    if (tgt > 7 && tgt < 33)
+    if (!std::isnan(tgt))
       this->target_temperature = tgt;
     if (cur > 1 && cur < 49)
       this->current_temperature = cur;
@@ -642,6 +644,14 @@ class AirconClimate : public PollingComponent, public climate::Climate, public u
   }
 
   float from_unit_temp_(uint8_t v) const { return this->fahrenheit_ ? (v - 32) / 1.8f : (float) v; }
+
+  static float setpoint_to_celsius_(uint8_t v) {
+    if (v >= 16 && v <= 32)
+      return v;
+    if (v >= 61 && v <= 90)
+      return (v - 32) / 1.8f;
+    return NAN;
+  }
 
   // The indoor unit keeps a setpoint per mode; remember ours so switching back
   // to a mode restores what the user had.
