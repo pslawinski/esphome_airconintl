@@ -116,8 +116,12 @@ class AirconClimate : public PollingComponent, public climate::Climate, public u
             break;
           }
           this->rx_errors_++;
-          ESP_LOGW(TAG, "%s; dropped %u-byte frame (%u RX errors so far)", this->parser_.error(),
-                   (unsigned) this->parser_.dropped_size(), (unsigned) this->rx_errors_);
+          ESP_LOGW(TAG, "%s; dropped %u-byte frame (LEN byte says %u), %u ms after last TX", this->parser_.error(),
+                   (unsigned) this->parser_.dropped_size(),
+                   this->parser_.dropped_size() > 4 ? (unsigned) this->parser_.data()[4] + 9 : 0u,
+                   (unsigned) (millis() - this->last_tx_ms_));
+          if (this->parser_.dropped_size() == this->parser_.size())
+            ESP_LOGW(TAG, "  %s", hex_(this->parser_.data(), this->parser_.size()).c_str());
           break;
         default:
           break;
@@ -133,6 +137,13 @@ class AirconClimate : public PollingComponent, public climate::Climate, public u
       ESP_LOGW(TAG, "RX stalled mid-frame; discarded %u bytes", (unsigned) n);
     }
     this->service_queue_(now);
+
+    if (now - this->stats_ms_ >= 60000) {
+      this->stats_ms_ = now;
+      ESP_LOGI(TAG, "Last 60 s: %u frames OK, %u RX errors, %u timeouts, %u TX", (unsigned) this->rx_ok_,
+               (unsigned) this->rx_errors_, (unsigned) this->timeouts_, (unsigned) this->tx_count_);
+      this->rx_ok_ = this->rx_errors_ = this->timeouts_ = this->tx_count_ = 0;
+    }
   }
 
   void update() override { this->enqueue_query_(); }
@@ -380,6 +391,7 @@ class AirconClimate : public PollingComponent, public climate::Climate, public u
         return;
       Pending &p = this->queue_.front();
       this->awaiting_ = false;
+      this->timeouts_++;
       if (p.query) {
         ESP_LOGW(TAG, "No response to status request");
         this->queue_.pop_front();
@@ -412,6 +424,7 @@ class AirconClimate : public PollingComponent, public climate::Climate, public u
       this->transmit_(p.cmd.frame());
     }
     this->awaiting_ = true;
+    this->tx_count_++;
     this->sent_ms_ = millis();
     this->last_tx_ms_ = this->sent_ms_;
   }
@@ -433,7 +446,9 @@ class AirconClimate : public PollingComponent, public climate::Climate, public u
   // ---------------- Receive ----------------
 
   void handle_frame_(const uint8_t *data, size_t len) {
-    ESP_LOGV(TAG, "RX %u bytes, LEN 0x%02X", (unsigned) len, data[4]);
+    this->rx_ok_++;
+    ESP_LOGV(TAG, "RX %u bytes, LEN 0x%02X, %u ms after TX", (unsigned) len, data[4],
+             (unsigned) (millis() - this->last_tx_ms_));
     bool response_to_set = false;
     if (this->awaiting_) {
       // The unit only talks when spoken to, so any valid frame answers the
@@ -707,6 +722,10 @@ class AirconClimate : public PollingComponent, public climate::Climate, public u
   Device_Status status_{};
   bool published_once_{false};
   uint32_t rx_errors_{0};
+  uint32_t rx_ok_{0};
+  uint32_t timeouts_{0};
+  uint32_t tx_count_{0};
+  uint32_t stats_ms_{0};
 
   std::deque<Pending> queue_;
   bool awaiting_{false};  // queue_.front() has been sent and is waiting for a reply
